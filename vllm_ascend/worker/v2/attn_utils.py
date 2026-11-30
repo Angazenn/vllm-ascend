@@ -74,6 +74,7 @@ from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DeepseekV
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    combine_cache_components,
     requires_contiguous_pa_kv_cache,
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
@@ -1483,6 +1484,20 @@ def create_kv_cache_runtime_views(
     for name, target in shared_layers.items():
         caches[name] = caches[target]
     return caches
+
+
+def dsv4_connector_pages(kv_caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor]]) -> dict[str, torch.Tensor]:
+    """One tensor per V4 cache owner. The physical block stride may include other owners."""
+    pages = {}
+    for name, cache in kv_caches.items():
+        if isinstance(cache, torch.Tensor):
+            pages[name] = cache
+        elif len(cache) == 1:
+            pages[name] = cache[0]
+        else:
+            key, scales = cache
+            pages[name] = combine_cache_components(key, scales)
+    return pages
 
 
 def unified_allocate_kv_cache(

@@ -233,7 +233,23 @@ def initialize_kv_cache(
     if is_profiling:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
-        self.kv_connector = upstream.get_kv_connector(self.vllm_config, kv_caches_dict)
+        connector_caches = kv_caches_dict
+        transfer = self.vllm_config.kv_transfer_config
+        if (
+            transfer is not None
+            and (
+                transfer.kv_connector == "MooncakeConnectorV2"
+                or (
+                    transfer.kv_connector in ("AscendStoreConnector", "MooncakeConnectorStoreV1")
+                    and transfer.get_from_extra_config("discard_partial_chunks", True)
+                )
+            )
+            and getattr(self.model_config.hf_text_config, "model_type", None) == "deepseek_v4"
+        ):
+            from vllm_ascend.worker.v2.attn_utils import dsv4_connector_pages
+
+            connector_caches = dsv4_connector_pages(kv_caches_dict)
+        self.kv_connector = upstream.get_kv_connector(self.vllm_config, connector_caches)
         # vLLM main carries routed-experts output through the AuxOutput
         # connector, which the V2 NPUModelRunner relies on via super().
         if self.vllm_config.aux_output_config.enabled:

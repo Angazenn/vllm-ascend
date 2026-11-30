@@ -273,6 +273,54 @@ def test_register_kv_caches_merges_only_full_pages(
         assert metadata.block_size_scales == [[1, 1]]
 
 
+@pytest.mark.parametrize("blocks,padding", [(1, 64), (4, 64), (4, 0)])
+@pytest.mark.parametrize("key_dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
+def test_dsv4_packed_indexer_publishes_one_payload_per_block(monkeypatch, blocks, padding, key_dtype, scale_dtype):
+    from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views, dsv4_connector_pages
+
+    spec = AscendMLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=key_dtype,
+        scale_dim=1,
+        scale_dtype=scale_dtype,
+        model_version="deepseek_v4",
+    )
+    pitch = spec.page_size_bytes + padding
+    name = "model.layers.0.indexer.k_cache"
+    raw = torch.empty(64 + blocks * pitch, dtype=torch.int8)
+    views = create_cache_component_views(
+        raw[64:], [(blocks, 16, 1, 128), (blocks, 16, 1, 1)], [spec.dtype, scale_dtype], pitch
+    )
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.kv_cache_config = KVCacheConfig(
+        num_blocks=blocks,
+        kv_cache_tensors=[
+            make_kv_cache_tensor(size=raw.nbytes, layers=[name], layer_stride=raw.nbytes, block_stride=pitch)
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+    )
+    worker.engine_id, worker.te_rpc_port = "producer", 9000
+    worker.block_size, worker.side_channel_host, worker.handshake_port = 16, "127.0.0.1", 5000
+    engine = MagicMock()
+    monkeypatch.setattr(base_worker, "global_te", engine)
+    worker.register_kv_caches({name: views})
+    regions = engine.register_buffer.call_args
+    worker.register_kv_caches(dsv4_connector_pages({name: views}))
+    metadata = worker.xfer_handshake_metadata
+    assert metadata.kv_caches_base_addr == [[views[0].data_ptr()]]
+    assert metadata.block_lens == [[sum(view[0].nbytes for view in views)]]
+    assert metadata.block_strides == [[pitch]]
+    assert metadata.block_shapes == [[(16, 1, 128 + views[1].element_size())]]
+    assert metadata.block_size_scales == [[1]]
+    assert engine.register_buffer.call_args == regions
+
+
 def test_shared_page_rejects_noncontiguous_blocks() -> None:
     raw_cache = torch.empty(4 * 64, dtype=torch.uint8)
     caches = (

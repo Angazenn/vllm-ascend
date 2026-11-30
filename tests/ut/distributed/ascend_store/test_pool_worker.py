@@ -1815,6 +1815,41 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         self.assertEqual(len(worker.group_kv_caches_base_addr[0]), 2)
         worker.m_store.register_buffer.assert_called_once()
 
+    def test_dsv4_packed_indexer_registers_whole_pages(self):
+        from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+        from vllm_ascend.worker.v2.attn_utils import create_cache_component_views, dsv4_connector_pages
+
+        spec = AscendMLAAttentionSpec(
+            block_size=64,
+            tokens_per_state=4,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.int8,
+            model_version="deepseek_v4",
+            scale_dim=1,
+            scale_dtype=torch.float16,
+        )
+        name = "model.layers.0.indexer.k_cache"
+        pitch = spec.page_size_bytes + 64
+        raw = torch.empty(64 + 3 * pitch, dtype=torch.int8)
+        views = create_cache_component_views(
+            raw[64:], [(3, 16, 1, 128), (3, 16, 1, 1)], [torch.int8, torch.float16], pitch
+        )
+        pages = dsv4_connector_pages({name: views})
+        for layerwise in (False, True):
+            with self.subTest(layerwise=layerwise):
+                worker = self._make_worker(use_layerwise=layerwise)
+                worker._transfer_threads_started = True
+                worker.hf_config = SimpleNamespace(model_type="deepseek_v4", num_hidden_layers=1)
+                worker.kv_cache_config = SimpleNamespace(
+                    num_blocks=3, kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)]
+                )
+                worker.register_kv_caches(pages)
+                self.assertIs(worker.kv_caches[name], pages[name])
+                self.assertEqual(worker.group_kv_caches_base_addr[0], [views[0].data_ptr()])
+                self.assertEqual(worker.group_block_len[0], [16 * 130])
+                self.assertEqual(worker.group_block_stride[0], [pitch])
+
     def test_register_nope_cache_skips_empty_rope_view(self):
         # A NoPE RoPE view is empty but retains its parent's backing storage.
         # Registering its null data_ptr would corrupt the aligned region start.
