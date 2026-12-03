@@ -19,6 +19,7 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_interface import (
+    AscendCircularSWASpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
     declared_kwarg,
@@ -36,6 +37,9 @@ STATE_RING_ROWS = 32
 MAX_MAIN_BLOCK_SIZE = 128
 PACKED_MAIN_BLOCK_SIZE = 512
 SWA_BLOCK_SIZE = 32
+# Keep a 128-token window plus 16 rows for speculative writes and rewind.
+CIRCULAR_SWA_ROWS = 144
+CIRCULAR_SWA_MAX_DRAFTS = 5
 
 # Fixed dimensions accepted by the packaged mixed-quant attention ABI.
 # The actual head sizes come from the model config; these bounds reject
@@ -50,7 +54,10 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
-def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):
+def make_swa_cache_spec(
+    *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, circular=False
+):
+    # A circular page holds one packed latent per original token.
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -58,6 +65,16 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
         head_size += (head_size // 32) * torch.bfloat16.itemsize
         dtype = torch.uint8
         cache_dtype = "a5_mxfp8_bf16_scale"
+    if circular:
+        return AscendCircularSWASpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=head_size,
+            head_size_v=0,
+            dtype=dtype,
+            sliding_window=window_size,
+            ring_rows=CIRCULAR_SWA_ROWS,
+        )
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
         num_kv_heads=1,

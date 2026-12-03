@@ -269,16 +269,17 @@ def qsmla(
         raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
     task_metadata = plans[ratio]
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
+    circular = metadata.swa.circular_swa
     output, _ = ops.mixed_quant_sparse_flash_mla(
         q,
         ori_kv=ori_kv,
         cmp_kv=cmp_kv,
         ori_sparse_indices=ori_indices,
         cmp_sparse_indices=cmp_indices,
-        ori_block_table=metadata.swa.block_table,
+        ori_block_table=metadata.swa.block_table if circular is None else circular.block_table,
         cmp_block_table=metadata.attention.block_table if has_cmp else None,
         cu_seqlens_q=metadata.swa.query_start_loc,
-        seqused_ori_kv=metadata.swa.seq_lens,
+        seqused_ori_kv=metadata.swa.seq_lens if circular is None else circular.seq_lens,
         seqused_cmp_kv=metadata.attention.cache_seq_lens if has_cmp else None,
         ori_topk_length=ori_lengths,
         cmp_topk_length=cmp_lengths if has_cmp else None,

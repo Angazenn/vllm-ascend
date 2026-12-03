@@ -580,14 +580,37 @@ class AscendCircularBufferSpec(CircularBufferSpec):
         return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())
 
 
+@dataclass(frozen=True, kw_only=True)
+class AscendCircularSWASpec(AscendCircularBufferSpec):
+    """Original-token packed MLA cache in a per-request ring."""
+
+    sliding_window: int
+    ring_rows: int
+
+    def get_num_kernel_states(self, kernel_block_size: int) -> int:
+        # The scheduler's power-of-two alignment is independent of ring storage.
+        # The SWA backend addresses this page directly and never subdivides it.
+        return self.ring_rows
+
+    @property
+    def prefix_replay_tokens(self) -> int:
+        return self.sliding_window
+
+
 def register_ascend_kv_cache_specs() -> None:
-    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager, AscendCircularSWAManager
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
 
     KVCacheSpecRegistry.register(
         kvcache_spec_cls=AscendCircularBufferSpec,
         manager_class=AscendCircularBufferManager,
         uniform_type_base_spec=AscendCircularBufferSpec,
+    )
+
+    KVCacheSpecRegistry.register(
+        kvcache_spec_cls=AscendCircularSWASpec,
+        manager_class=AscendCircularSWAManager,
+        uniform_type_base_spec=AscendCircularSWASpec,
     )
 
     KVCacheSpecRegistry.register(

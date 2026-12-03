@@ -298,12 +298,20 @@ if not vllm_version_is("0.34.0"):
             SlidingWindowManager,
         )
 
-        from vllm_ascend.core.kv_cache_interface import AscendCircularBufferSpec, AscendIndexerKPoolTailSpec
+        from vllm_ascend.core.kv_cache_interface import (
+            AscendCircularBufferSpec,
+            AscendCircularSWASpec,
+            AscendIndexerKPoolTailSpec,
+        )
 
         if isinstance(spec, AscendIndexerKPoolTailSpec):
             from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
 
             return KpoolTailManager.config()
+        if isinstance(spec, AscendCircularSWASpec):
+            from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularSWAManager
+
+            return AscendCircularSWAManager.config(window_size=spec.sliding_window)
         if isinstance(spec, AscendCircularBufferSpec):
             from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 

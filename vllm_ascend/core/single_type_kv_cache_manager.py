@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend allocation notifications for circular state sharing physical pages."""
 
+from dataclasses import dataclass
+
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
@@ -40,3 +42,17 @@ class AscendCircularBufferManager(CircularBufferManager):
                 max_admission_blocks_per_request,
             )
             self._record_new_block_ids = needs_kv_cache_zeroing
+
+
+class AscendCircularSWAManager(AscendCircularBufferManager):
+    """Allocate one private SWA ring and rebuild its window on a prefix hit."""
+
+    if not vllm_version_is("0.34.0"):
+
+        @dataclass(frozen=True, slots=True)
+        class Params(AscendCircularBufferManager.Params):
+            window_size: int
+
+    @classmethod
+    def prefix_replay_tokens(cls, config):
+        return config.params.window_size

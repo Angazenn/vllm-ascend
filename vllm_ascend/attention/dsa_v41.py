@@ -45,12 +45,14 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import (
     AscendCircularBufferSpec,
+    AscendCircularSWASpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import MAX_MAIN_BLOCK_SIZE, STATE_RING_ROWS, is_split_main_spec
+from vllm_ascend.models.deepseek_v41.circular_swa import CircularSWAPlan, build_circular_swa_plan
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -238,6 +240,8 @@ class AscendDSAV41Metadata(AttentionMetadata):
     replay_block_table: torch.Tensor | None = None
     replay_cache_blocks: torch.Tensor | None = None
     replay_cache_offsets: torch.Tensor | None = None
+    circular_swa: CircularSWAPlan | None = None
+    swa_prefill_cache: torch.Tensor | None = None
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
@@ -401,12 +405,19 @@ class AscendDSAV41Impl:
         )
 
     @staticmethod
-    def _write_swa_cache(attn, metadata, value):
+    def _write_swa_cache(attn, metadata, value, *, prepare_attention=True):
         if not value.shape[0]:
             return
         cache = attn.dsa_attn.swa_cache_layer.kv_cache
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
+            circular = metadata.circular_swa
+            if prepare_attention and circular is not None and circular.prefill is not None:
+                prefill = circular.prefill
+                # Save the old window before publishing any wrapped writes.
+                scratch = prefill.clone_history(cache)
+                backend.write_attention_cache(scratch, prefill.write_slots[: value.shape[0]], value, kind="win")
+                metadata.swa_prefill_cache = scratch
             backend.write_attention_cache(
                 cache,
                 metadata.flat_slot_mapping[: value.shape[0]],
@@ -437,7 +448,7 @@ class AscendDSAV41Impl:
             return
         cos, sin = metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
         kv = self._project_kv(attn, hidden_states, cos, sin)
-        AscendDSAV41Impl._write_swa_cache(attn, metadata.swa, kv)
+        AscendDSAV41Impl._write_swa_cache(attn, metadata.swa, kv, prepare_attention=False)
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
@@ -735,9 +746,13 @@ class AscendDSAV41Impl:
             compressed_lengths = None
             if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
                 compressed_lengths = attn.shared_state.topk_lengths[: q.shape[0]]
+            swa_cache = metadata.swa.swa_prefill_cache
+            if swa_cache is None:
+                swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
+            metadata.swa.swa_prefill_cache = None
             return backend.qsmla(
                 q,
-                attn.dsa_attn.swa_cache_layer.kv_cache,
+                swa_cache,
                 source_cache,
                 metadata,
                 compressed_indices,
@@ -892,7 +907,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # Allocate both decode and prefill owners before graph capture.
         self._build_query_metadata = build_query_metadata
         self._build_compressor_metadata = build_compressor_metadata
-        if isinstance(kv_cache_spec, CircularBufferSpec):
+        if isinstance(kv_cache_spec, AscendCircularSWASpec):
+            self._cache_kind = "swa"
+        elif isinstance(kv_cache_spec, CircularBufferSpec):
             self._cache_kind = "compressor_state"
         elif isinstance(kv_cache_spec, AscendSlidingWindowMLASpec):
             self._cache_kind = "swa"
@@ -928,6 +945,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._slot_mapping_2d = torch.full((max_tokens, 2), -1, dtype=torch.int32, device=device)
         self._flat_slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
         self._seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
+        self._circular_swa_read_lens = (
+            torch.empty_like(self._seq_lens) if isinstance(kv_cache_spec, AscendCircularSWASpec) else None
+        )
         self._max_tokens = max_tokens
         self._dspark_swa_indices = None
         self._dspark_swa_lengths = None
@@ -1734,11 +1754,47 @@ class AscendDSAV41SWAMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         update_cache = bool(update_cache)
         if build_query or update_cache:
             self._prepare_rope(common, req, **kwargs)
-        if build_query:
-            self._build_attention_query(common, req, **kwargs)
-        if update_cache:
-            self._build_swa_cache(common, req, **kwargs)
+        if isinstance(self.kv_cache_spec, AscendCircularSWASpec):
+            self._build_circular_swa(common, req, build_query, update_cache, **kwargs)
+        else:
+            if build_query:
+                self._build_attention_query(common, req, **kwargs)
+            if update_cache:
+                self._build_swa_cache(common, req, **kwargs)
         return req
+
+    def _build_circular_swa(self, common, req, build_query, update_cache, **kwargs) -> None:
+        if req.num_reqs == 0 or req.num_input_tokens == 0:
+            req.flat_slot_mapping = self._flat_slot_mapping[:0]
+            return
+        floor = kwargs.get("replay_start", getattr(common, "replay_start", None))
+        plan = build_circular_swa_plan(
+            req.block_table,
+            req.query_start_loc[: req.num_reqs + 1],
+            req.seq_lens[: req.num_reqs],
+            req.positions[: req.num_input_tokens],
+            floor[: req.num_reqs] if floor is not None else None,
+            num_actual_tokens=req.num_actual_tokens,
+            window_size=self._window_size,
+            ring_rows=req.storage_block_size,
+            max_query_len=req.max_query_len if build_query else 0,
+        )
+        if plan.prefill is None:
+            assert self._circular_swa_read_lens is not None
+            read_lens = self._circular_swa_read_lens[: req.num_reqs]
+            read_lens.copy_(plan.seq_lens)
+            plan.seq_lens = read_lens
+        req.circular_swa = plan
+        if update_cache:
+            req.flat_slot_mapping = self._flat_slot_mapping[: req.num_input_tokens]
+            req.flat_slot_mapping.copy_(plan.ring_slots)
+        if build_query:
+            assert self._a5_causal_swa_indices is not None and self._a5_causal_swa_lengths is not None
+            req.ori_sparse_indices = self._a5_causal_swa_indices[: req.num_input_tokens]
+            req.ori_topk_length = self._a5_causal_swa_lengths[: req.num_input_tokens]
+            req.ori_sparse_indices.copy_(plan.indices)
+            req.ori_topk_length.copy_(plan.lengths)
+            self._build_smla_metadata(common, req, max_ori_seq_len=req.max_seq_len, **kwargs)
 
     def _build_swa_cache(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         self._build_cache_slots(common, req, **kwargs)
@@ -1989,9 +2045,11 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
             SlidingWindowManager,
         )
 
-        from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+        from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager, AscendCircularSWAManager
 
         spec = self.get_kv_cache_spec(vllm_config)
+        if isinstance(spec, AscendCircularSWASpec):
+            return AscendCircularSWAManager.layer_config(spec, window_size=spec.sliding_window)
         if isinstance(spec, CircularBufferSpec):
             manager = (
                 AscendCircularBufferManager if isinstance(spec, AscendCircularBufferSpec) else CircularBufferManager
@@ -2011,6 +2069,8 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
     def get_attn_backend(self):
         spec = self.spec
 
+        if isinstance(spec, AscendCircularSWASpec):
+            return DeepseekV41SWABackend
         if isinstance(spec, CircularBufferSpec):
             return DeepseekV41StateBackend
 

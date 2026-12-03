@@ -111,6 +111,7 @@ from vllm_ascend.worker.v2.pp_transport import (
 )
 
 from .cache_config import (
+    CIRCULAR_SWA_MAX_DRAFTS,
     MAX_MAIN_BLOCK_SIZE,
     PACKED_MAIN_BLOCK_SIZE,
     SWA_BLOCK_SIZE,
@@ -787,6 +788,8 @@ def make_pp_cache_transport(vllm_config, config, prefix, start_layer, end_layer,
 class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
     """Ascend SWA cache registered with the V4.1 allocator."""
 
+    supports_circular_swa = True
+
     def __init__(
         self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False, *, pipeline_parallel=False
     ):
@@ -796,6 +799,17 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
             block_size = MAX_MAIN_BLOCK_SIZE
         else:
             block_size = min(cache_config.block_size, SWA_BLOCK_SIZE)
+        vllm_config = get_current_vllm_config()
+        speculative = vllm_config.speculative_config
+        num_drafts = speculative.num_speculative_tokens if speculative is not None else 0
+        circular = (
+            self.supports_circular_swa
+            and bounded_replay
+            and cache_config.block_size == PACKED_MAIN_BLOCK_SIZE
+            and uses_a5_packed_cache()
+            and window_size == MAX_MAIN_BLOCK_SIZE
+            and num_drafts <= CIRCULAR_SWA_MAX_DRAFTS
+        )
         spec = make_swa_cache_spec(
             block_size=block_size,
             window_size=window_size,
@@ -803,8 +817,9 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
             dtype=dtype,
             cache_dtype=cache_config.cache_dtype,
             bounded_replay=bounded_replay,
+            circular=circular,
         )
-        super().__init__(get_current_vllm_config(), prefix, spec)
+        super().__init__(vllm_config, prefix, spec)
         self.head_dim = head_dim
         self.window_size = window_size
         self.dtype = dtype

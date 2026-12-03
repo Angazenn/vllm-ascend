@@ -88,6 +88,8 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
     ``DeepseekV41DraftSWASpec`` exists only to identify the draft cache.
     """
 
+    supports_circular_swa = False
+
     # TODO: Extract DeepseekV41DraftSWASpec construction from this cache subclass.
     def get_kv_cache_spec(self, vllm_config):
         spec = super().get_kv_cache_spec(vllm_config)
