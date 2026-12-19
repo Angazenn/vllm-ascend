@@ -285,6 +285,27 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
+if(NOT SOC_VERSION MATCHES "ascend310p.*")
+  pybind11_add_module(vllm_ascend_vmm csrc/vmm/ascend_vmm.cpp)
+  target_include_directories(vllm_ascend_vmm PRIVATE
+    ${TORCH_INCLUDE_DIRS}
+    ${ASCEND_HOME_PATH}/include
+    ${TORCH_NPU_PATH}/include
+  )
+  target_link_directories(vllm_ascend_vmm PRIVATE
+    ${TORCH_LIBRARY_DIRS}
+    ${TORCH_NPU_PATH}/lib
+    ${ASCEND_HOME_PATH}/lib64
+  )
+  target_link_libraries(vllm_ascend_vmm PRIVATE
+    ${TORCH_LIBRARIES}
+    torch_npu
+    ascendcl
+  )
+  add_dependencies(vllm_ascend_C vllm_ascend_vmm)
+  install(TARGETS vllm_ascend_vmm DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+endif()
+
 if(SOC_VERSION MATCHES "ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()

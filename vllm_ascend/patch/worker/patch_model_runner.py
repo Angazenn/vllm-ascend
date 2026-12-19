@@ -5,6 +5,7 @@ from contextlib import AbstractContextManager
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.extensible_kv_cache import ExtensibleKVCache, kv_cache_export_handle_types
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
@@ -44,14 +45,18 @@ def initialize_kv_cache(
     kv_cache_allocation_context: AbstractContextManager | None = None,
     extensible: bool = False,
 ) -> None:
-    self.extensible_kv_cache = None
-    if extensible:
-        raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
-
     # GPUWorker finalizes the PD interleave before KV cache initialization.
     self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
     kv_cache_config = upstream.deepcopy(kv_cache_config)
     self.kv_cache_config = kv_cache_config
+    self.extensible_kv_cache = None
+    if extensible:
+        self.extensible_kv_cache = ExtensibleKVCache(
+            kv_cache_config,
+            self.device,
+            self.cache_config.get_resolved_kv_cache_layout(),
+            export_handle_types=kv_cache_export_handle_types(self.vllm_config),
+        )
 
     block_table_max_model_len = self.max_model_len
     if self.is_encoder_decoder:
@@ -209,6 +214,7 @@ def initialize_kv_cache(
         if self.vllm_config.attention_config.hisparse_config is not None
         else ()
     )
+    allocate_fn = self.extensible_kv_cache.allocate if self.extensible_kv_cache is not None else None
     with self.jit_warmup_registry.activate():
         kv_caches_dict = upstream.init_kv_cache(
             self.compilation_config.static_forward_context,
@@ -219,7 +225,7 @@ def initialize_kv_cache(
             kv_cache_allocation_context=kv_cache_allocation_context,
             block_tables=self.block_tables,
             attn_groups=attn_groups,
-            allocate=None,
+            allocate=allocate_fn,
         )
     register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
     if register_sparse_kv_caches is not None:
@@ -240,7 +246,7 @@ def initialize_kv_cache(
         self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
             self.compilation_config.static_forward_context
         )
-    if is_profiling:
+    if is_profiling or extensible:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
         if vllm_version_is("0.35.0"):
@@ -249,6 +255,7 @@ def initialize_kv_cache(
             self.kv_connector = upstream.get_kv_connector(
                 self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
             )
+    if not is_profiling:
         # vLLM main carries routed-experts output through the AuxOutput
         # connector, which the V2 NPUModelRunner relies on via super().
         if self.vllm_config.aux_output_config.enabled:

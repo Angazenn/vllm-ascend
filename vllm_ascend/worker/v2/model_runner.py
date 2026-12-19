@@ -117,6 +117,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
     create_hccl_pg_options,
@@ -137,7 +138,9 @@ from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_comp
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
+    _resolve_cache_attention_groups,
     build_attn_state,
+    create_committed_kv_cache_runtime_views,
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
@@ -507,6 +510,7 @@ class NPUModelRunner(GPUModelRunner):
         self,
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None,
+        extensible: bool = False,
     ) -> None:
         # Upstream initialize_kv_cache builds the attention metadata builders
         # via init_attn_backend; the DSA builder registers its fused Q-RMS
@@ -521,6 +525,7 @@ class NPUModelRunner(GPUModelRunner):
             super().initialize_kv_cache(
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
+                extensible=extensible,
             )
 
     def _has_target_flashmla_attention(self) -> bool:
@@ -534,10 +539,59 @@ class NPUModelRunner(GPUModelRunner):
             for group in groups
         )
 
+    def _wrap_mamba_copy_kv_connector(self) -> None:
+        copy_mamba_state = getattr(self.model_state, "copy_state_after_kv_load", None)
+        if (
+            callable(copy_mamba_state)
+            and has_kv_transfer_group()
+            and needs_mamba_state_copy_after_load(get_kv_transfer_group())
+        ):
+            self.kv_connector = MambaCopyKVConnector(self.kv_connector, copy_mamba_state)
+
+    def rebind_extensible_kv_cache(self, kv_cache: Any, kv_cache_config: KVCacheConfig) -> None:
+        """Rebind Ascend runtime views over the committed VMM segments after extend."""
+        forward_context = self.compilation_config.static_forward_context
+        layout = self.cache_config.get_resolved_kv_cache_layout()
+        _, shared_layers, attn_groups = _resolve_cache_attention_groups(
+            self.vllm_config,
+            kv_cache_config,
+            self.kernel_block_sizes,
+        )
+        committed = create_committed_kv_cache_runtime_views(
+            kv_cache_config,
+            kv_cache,
+            attn_groups,
+            self.kernel_block_sizes,
+            shared_layers,
+            layout,
+        )
+        bind_kv_cache_to_layers(
+            {name: cache for name, cache in committed.items() if name in forward_context},
+            forward_context,
+        )
+        self.kv_caches_by_layer = committed
+        self.kv_caches = [
+            tensor
+            for cache in committed.values()
+            for tensor in (cache if isinstance(cache, (tuple, list)) else (cache,))
+            if tensor is not None and tensor.device == self.device
+        ]
+        if self.vllm_config.cache_config.use_replayssm:
+            from vllm.v1.worker.replayssm_utils import (
+                get_replayssm_block_copy_tensors,
+                initialize_replayssm_ring_trackers,
+            )
+
+            initialize_replayssm_ring_trackers(kv_cache_config, forward_context)
+            self.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(forward_context)
+        if self.kv_block_zeroer is not None or kv_cache_config.needs_kv_cache_zeroing:
+            self._init_kv_zero_meta()
+
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
+        extensible: bool = False,
     ) -> None:
         self._cow_page_views = {}
         # Match V1's physical buffer plan without mutating the scheduler's
@@ -577,7 +631,7 @@ class NPUModelRunner(GPUModelRunner):
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
-            self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
+            self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context, extensible=extensible)
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (
@@ -649,13 +703,8 @@ class NPUModelRunner(GPUModelRunner):
                     layers, warmup=registry is not None and getattr(kernel_config, "enable_jit_warmup", True)
                 )
 
-        copy_mamba_state = getattr(self.model_state, "copy_state_after_kv_load", None)
-        if (
-            callable(copy_mamba_state)
-            and has_kv_transfer_group()
-            and needs_mamba_state_copy_after_load(get_kv_transfer_group())
-        ):
-            self.kv_connector = MambaCopyKVConnector(self.kv_connector, copy_mamba_state)
+        if not extensible:
+            self._wrap_mamba_copy_kv_connector()
 
         self.initialize_spec_cpu_length_sync()
 

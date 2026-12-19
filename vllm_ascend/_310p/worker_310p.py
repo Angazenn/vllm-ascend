@@ -33,6 +33,9 @@ from vllm_ascend.worker.worker import NPUWorker, init_workspace_manager
 
 
 class NPUWorker310(NPUWorker):
+    def extensible_kv_cache_unsupported_reason(self) -> str | None:
+        return "it is not supported on Ascend 310P"
+
     def _scale_kv_cache_memory_for_multi_group(self, available_memory: int) -> int:
         layers = self.get_kv_cache_layer_configs()
         layout_resolver = getattr(self.vllm_config.cache_config, "get_resolved_kv_cache_layout", None)

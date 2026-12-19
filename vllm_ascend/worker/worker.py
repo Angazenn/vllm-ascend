@@ -33,6 +33,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed
 import torch_npu
+from torch.distributed import ReduceOp
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
@@ -52,13 +53,16 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.utils import all_reduce_int
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
@@ -71,12 +75,21 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker import gpu_worker
+from vllm.v1.worker.extensible_kv_cache import (
+    extend_kv_cache,
+    kv_cache_export_handle_types,
+    kv_cache_lent_for_weight_update,
+    measure_kv_cache_blocks,
+    pad_kv_cache_segments,
+    registers_kv_cache_memory,
+)
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
+from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-exported for _310p)
 
@@ -225,6 +238,16 @@ def _min_free_bytes_across_ranks(free_bytes: int) -> int:
     budget = torch.tensor([free_bytes], dtype=torch.int64, device="cpu")
     torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group)
     return int(budget.item())
+
+
+def _min_across_ranks(value: int) -> int:
+    """Minimum of value across the world CPU group (no-op when distributed is inactive)."""
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return value
+    world = get_world_group()
+    if world.world_size <= 1:
+        return value
+    return all_reduce_int(world.cpu_group, value)
 
 
 def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) -> int:
@@ -443,6 +466,9 @@ class NPUWorker(GPUWorker):
         global_te.unregister_buffer()
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
+        extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
+        if extensible_kv_cache is not None:
+            extensible_kv_cache.release_physical()
         backend.suspend(discardable)
         self._kv_cache_suspended = True
         free_bytes_after_sleep, total = torch.npu.mem_get_info()
@@ -488,6 +514,9 @@ class NPUWorker(GPUWorker):
             self._check_nz_disabled()
         self.sleep_mode_backend.resume(tags)
         wake_kv = tags is None or "kv_cache" in tags
+        extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
+        if extensible_kv_cache is not None and wake_kv:
+            extensible_kv_cache.recommit()
         clear_null_block = wake_kv and isinstance(self.model_runner, NPUModelRunner)
         if clear_null_block and not wake_weights:
             zeroer = self.model_runner.kv_block_zeroer
@@ -702,18 +731,9 @@ class NPUWorker(GPUWorker):
 
         # take current memory snapshot
         self.init_snapshot = MemorySnapshot(device=device)
-        self.requested_memory = self.init_snapshot.total_memory * self._get_gpu_memory_utilization()
-        if self.init_snapshot.free_memory < self.requested_memory:
-            GiB = lambda b: round(b / GiB_bytes, 2)
-            raise ValueError(
-                f"Free memory on device "
-                f"({GiB(self.init_snapshot.free_memory)}/"
-                f"{GiB(self.init_snapshot.total_memory)} GiB) on startup "
-                f"is less than desired GPU memory utilization "
-                f"({self._get_gpu_memory_utilization()}, "
-                f"{GiB(self.requested_memory)} GiB). Decrease GPU memory "
-                f"utilization or reduce GPU memory used by other processes."
-            )
+        if self.cache_config.enable_extensible_kv_cache:
+            self.init_free_memory = current_platform.free_device_memory(device)
+        self.requested_memory = request_memory(self.init_snapshot, self.cache_config)
 
         if (
             self.parallel_config.data_parallel_size > 1
@@ -905,7 +925,7 @@ class NPUWorker(GPUWorker):
         self.non_torch_memory = profile_result.non_torch_increase
 
         free_gpu_memory = profile_result.after_profile.free_memory
-        assert self.init_snapshot.free_memory > free_gpu_memory, (
+        assert self.init_snapshot.free_memory >= free_gpu_memory, (
             "Error in memory profiling. "
             f"Initial free memory {GiB(self.init_snapshot.free_memory)} GiB, "
             f"current free memory {GiB(free_gpu_memory)} GiB. "
@@ -915,9 +935,10 @@ class NPUWorker(GPUWorker):
             "isolate vLLM in its own container."
         )
         self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
-        self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
-            self.available_kv_cache_memory_bytes,
-        )
+        if not self.cache_config.enable_extensible_kv_cache:
+            self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
+                self.available_kv_cache_memory_bytes,
+            )
 
         logger.debug(profile_result)
         logger.info_once(
@@ -1159,7 +1180,69 @@ class NPUWorker(GPUWorker):
                 self.model_runner.get_model(),
             )
 
+    def _cleanup_warmup_req_states(self) -> None:
+        # The synthetic warmup requests share the runner's request-state
+        # pool with real ones. Their release goes through the upstream
+        # scheduler path and can leave slots behind (observed on a2
+        # dflash: the first real step asserted "No free indices").
+        # Dropping whatever is still registered keeps the pool usable;
+        # remove_request is a no-op for ids that are already gone.
+        req_states = getattr(self.model_runner, "req_states", None)
+        warmup_req_id_prefixes = (
+            "_warmup",
+            "_context_warmup",
+            "_v2_mixed_warmup",
+        )
+        if req_states is not None:
+            registered = getattr(req_states, "req_id_to_index", None)
+            if isinstance(registered, dict):
+                for req_id in [req_id for req_id in registered if req_id.startswith(warmup_req_id_prefixes)]:
+                    try:
+                        req_states.remove_request(req_id)
+                    except Exception:
+                        logger.warning(
+                            "Failed to release V2 warmup request slot %s.",
+                            req_id,
+                            exc_info=True,
+                        )
+
+    def extensible_kv_cache_unsupported_reason(self) -> str | None:
+        reason = vmm_unavailable_reason(kv_cache_export_handle_types(self.vllm_config))
+        if reason is None:
+            from vllm_ascend.worker.v2.attn_utils import extensible_kv_cache_unsupported_reason_for_layers
+
+            reason = extensible_kv_cache_unsupported_reason_for_layers(
+                self.vllm_config,
+                self.get_kv_cache_layer_configs(),
+            )
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            world = get_world_group()
+            if world.world_size > 1 and all_reduce_int(world.cpu_group, int(reason is not None), ReduceOp.MAX):
+                return reason or "another rank cannot use it"
+        return reason
+
+    def disable_extensible_kv_cache(self) -> None:
+        self.cache_config.enable_extensible_kv_cache = False
+        self.requested_memory = request_memory(self.init_snapshot, self.cache_config)
+
+    def extend_kv_cache(self, num_blocks: int) -> None:
+        """Commit the final size of an extensible KV cache."""
+        extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
+        if hasattr(self.model_runner, "_wrap_mamba_copy_kv_connector"):
+            self.model_runner._wrap_mamba_copy_kv_connector()
+        from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
+
+        maybe_wrap_c8_v_scale_connector(
+            self.model_runner, self.model_runner.kv_cache_config, self.vllm_config.kv_transfer_config
+        )
+        self.cache_config.num_gpu_blocks = num_blocks
+        if getattr(self.model_runner, "adaptive_verification", None) is not None:
+            self.model_runner.profile_adaptive_verification()
+
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        extensible = bool(self.cache_config.enable_extensible_kv_cache)
+        if extensible:
+            torch.npu.reset_peak_memory_stats(self.device)
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
         if not self.model_config.enforce_eager:
@@ -1206,7 +1289,7 @@ class NPUWorker(GPUWorker):
         # Reuse upstream dummy prefill/decode to trigger those compiles at startup.
         # Must run before capture_model(): warmup can grow the workspace.
         kernel_config = getattr(self.vllm_config, "kernel_config", None)
-        if getattr(kernel_config, "enable_jit_warmup", True):
+        if getattr(kernel_config, "enable_jit_warmup", True) or extensible:
             from vllm.triton_utils import HAS_TRITON
 
             # Guard with HAS_TRITON: on platforms without Triton (such as
@@ -1216,53 +1299,26 @@ class NPUWorker(GPUWorker):
             # which has no supports_v2_triton_warmup(); default to not warming.
             supports_v2_triton_warmup = getattr(self.model_runner, "supports_v2_triton_warmup", None)
             if HAS_TRITON and supports_v2_triton_warmup is not None and supports_v2_triton_warmup():
-                from contextlib import nullcontext
-
-                from vllm.v1.worker.gpu.warmup import warmup_kernels
+                from vllm.v1.worker.gpu.warmup import run_kv_cache_sizing_warmup, warmup_kernels
 
                 logger.info("Warming up V2 prefill/decode Triton kernels.")
-                # The dummy forwards below allocate real activation buffers, so
-                # they transiently raise the memory watermark. The activation
-                # peak used for the --kv-cache-memory suggestion is unaffected:
-                # it was frozen during memory profiling (see
-                # _determine_available_memory, which snapshots torch_peak_increase
-                # before this method runs). A tight budget can nevertheless be
-                # pushed over the edge by these buffers, which is another reason
-                # to keep the warmup behind enable_jit_warmup.
-                # Mirror upstream: hold the EPLB record gate and expert-offload
-                # LRC observation closed around the dummy forward. Guarded
-                # because a runner that never initialises them (or a
-                # non-NPUModelRunner mock) must not raise AttributeError here,
-                # before the warmup itself even starts.
                 eplb = getattr(self.model_runner, "eplb", None)
                 offload_manager = expert_offload.get_manager(getattr(self.model_runner, "model", None))
-                # The dummy forwards allocate real activation buffers on top of
-                # the already profiled weights and KV cache. On a tight device
-                # (measured: A2 single card running MTP spec decode, 57.8 of
-                # 61.0 GiB already allocated, a 5.98 GiB transient) that pushes
-                # the allocator over the edge and the engine fails to start.
-                # Scale the warmup batch to the memory actually free rather than
-                # skipping it: every kernel still compiles, so the warmup keeps
-                # covering the decode/spec-decode paths; only the largest batch
-                # shape is not exercised under pressure.
-                # The dummy forwards need their own transient on top of whatever is
-                # still free, so the headroom must exceed that transient rather than
-                # equal it: a free-memory reading just below the requirement has to
-                # scale the batch down too.
-                warmup_headroom = 16 << 30  # bytes; transient plus a margin
-                # Use one budget for all ranks: the synthetic forwards below run
-                # collectives, so a rank that scales differently would hang them.
-                free_bytes = _min_free_bytes_across_ranks(torch.npu.mem_get_info()[0])
                 original_max_num_tokens = self.model_runner.max_num_tokens
-                scaled_max_num_tokens = _warmup_token_budget(free_bytes, warmup_headroom, original_max_num_tokens)
-                if scaled_max_num_tokens != original_max_num_tokens:
-                    self.model_runner.max_num_tokens = scaled_max_num_tokens
-                    logger.info(
-                        "V2 warmup: %.1f GiB free, scaling the warmup batch to %d of %d tokens.",
-                        free_bytes / (1 << 30),
-                        self.model_runner.max_num_tokens,
-                        original_max_num_tokens,
-                    )
+                if not extensible:
+                    warmup_headroom = 16 << 30  # bytes; transient plus a margin
+                    # Use one budget for all ranks: the synthetic forwards below run
+                    # collectives, so a rank that scales differently would hang them.
+                    free_bytes = _min_free_bytes_across_ranks(torch.npu.mem_get_info()[0])
+                    scaled_max_num_tokens = _warmup_token_budget(free_bytes, warmup_headroom, original_max_num_tokens)
+                    if scaled_max_num_tokens != original_max_num_tokens:
+                        self.model_runner.max_num_tokens = scaled_max_num_tokens
+                        logger.info(
+                            "V2 warmup: %.1f GiB free, scaling the warmup batch to %d of %d tokens.",
+                            free_bytes / (1 << 30),
+                            self.model_runner.max_num_tokens,
+                            original_max_num_tokens,
+                        )
                 try:
                     torch.npu.empty_cache()
                     with (
@@ -1271,6 +1327,8 @@ class NPUWorker(GPUWorker):
                     ):
                         warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
                 except torch.OutOfMemoryError:
+                    if extensible:
+                        raise
                     # A warmup is an optimization, never a reason to fail engine
                     # startup: fall back to compiling those kernels on first use.
                     logger.warning(
@@ -1278,11 +1336,6 @@ class NPUWorker(GPUWorker):
                     )
                 finally:
                     self.model_runner.max_num_tokens = original_max_num_tokens
-                    # A device fault inside the warmup leaves the ACL context
-                    # unusable, and the release below then raises and hides the
-                    # traceback that aborted startup. Cleanup must never mask the
-                    # original failure. LoRA engines never reach this block: the
-                    # capability gate skips the warmup for them.
                     try:
                         torch.npu.empty_cache()
                     except Exception:
@@ -1290,34 +1343,30 @@ class NPUWorker(GPUWorker):
                             "V2 warmup: releasing the cache failed after the warmup; ignoring it.",
                             exc_info=True,
                         )
-                    # The synthetic warmup requests share the runner's request-state
-                    # pool with real ones. Their release goes through the upstream
-                    # scheduler path and can leave slots behind (observed on a2
-                    # dflash: the first real step asserted "No free indices").
-                    # Dropping whatever is still registered keeps the pool usable;
-                    # remove_request is a no-op for ids that are already gone.
-                    req_states = getattr(self.model_runner, "req_states", None)
-                    # Covers _warmup*, _context_warmup* and _v2_mixed_warmup*,
-                    # the prefixes the upstream warmup helpers build.
-                    warmup_req_id_prefixes = (
-                        "_warmup",
-                        "_context_warmup",
-                        "_v2_mixed_warmup",
-                    )
-                    if req_states is not None:
-                        registered = getattr(req_states, "req_id_to_index", None)
-                        if isinstance(registered, dict):
-                            for req_id in [
-                                req_id for req_id in registered if req_id.startswith(warmup_req_id_prefixes)
-                            ]:
-                                try:
-                                    req_states.remove_request(req_id)
-                                except Exception:
-                                    logger.warning(
-                                        "Failed to release V2 warmup request slot %s.",
-                                        req_id,
-                                        exc_info=True,
-                                    )
+                    self._cleanup_warmup_req_states()
+
+                if extensible:
+                    kv_cache = self.model_runner.extensible_kv_cache
+                    assert kv_cache is not None
+                    # Release garbage warmup blocks so sizing steps measure against
+                    # only the blocks they address.
+                    kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+                    self.model_runner.block_tables.clear_input_block_tables()
+                    try:
+                        with (
+                            eplb.suppress() if eplb is not None else nullcontext(),
+                            offload_manager.suppress_cache_observation()
+                            if offload_manager is not None
+                            else nullcontext(),
+                        ):
+                            run_kv_cache_sizing_warmup(self.model_runner, self.execute_model, self.sample_tokens)
+                    finally:
+                        self._cleanup_warmup_req_states()
+                    kv_cache.record_transient_peak()
+                    if not self.model_config.enforce_eager:
+                        # Release sizing blocks before ACLGraph capture so graphs fit.
+                        kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+                        self.model_runner.block_tables.clear_input_block_tables()
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
@@ -1325,12 +1374,12 @@ class NPUWorker(GPUWorker):
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
-        # pre-specified) so that peak_activation_memory etc. are available.
-        # non_kv_memory already includes NPU graph memory, so the suggestion
-        # accounts for all measured memory categories. A 150 MiB buffer is kept
-        # because memory_profiling may slightly underestimate non-torch
-        # allocations (ACL context, HCCL buffers, driver layer, etc.).
-        if self.cache_config.kv_cache_memory_bytes is None and hasattr(self, "peak_activation_memory"):
+        # pre-specified) and not using extensible KV cache sizing.
+        if (
+            not extensible
+            and self.cache_config.kv_cache_memory_bytes is None
+            and hasattr(self, "peak_activation_memory")
+        ):
             redundancy_buffer = 150 * (1 << 20)  # 150 MiB safety margin
             non_kv_memory = (
                 self.model_runner.model_memory_usage
@@ -1371,8 +1420,8 @@ class NPUWorker(GPUWorker):
             if suggested_to_requested > 0:
                 maybe_save_startup_plan(self, suggested_to_requested)
 
-        # Call ATB matmul to warm up; otherwise, the first operation (ReshapeAndCache)
-        # may cause performance degradation at runtime.
+        # Call ATB matmul to warm up before extensible KV cache sizing so one-time
+        # ATB workspace/context allocations are accounted for in free memory.
         if get_current_hardware_profile().supports(HardwareCapability.ATB_WARMUP):
             self._warm_up_atb()
         # Keep thread affinity after warmup and capture. Engram HOST_UVA tables
@@ -1393,7 +1442,21 @@ class NPUWorker(GPUWorker):
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
         # Skip startup objects in cyclic collections during inference, as GPUWorker does.
+        gc.unfreeze()
         freeze_gc_heap()
+        num_kv_blocks = None
+        if extensible:
+            kv_cache = self.model_runner.extensible_kv_cache
+            assert kv_cache is not None
+            num_kv_blocks = _min_across_ranks(
+                measure_kv_cache_blocks(
+                    kv_cache,
+                    self.vllm_config,
+                    self.device,
+                    init_free_memory=self.init_free_memory,
+                    requested_memory=int(self.requested_memory),
+                )
+            )
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             # `encoder_compilation_time` was added after v0.19.1 (vLLM #39240); fall
@@ -1403,6 +1466,7 @@ class NPUWorker(GPUWorker):
                 "encoder_compilation_time",
                 0.0,
             ),
+            num_kv_blocks=num_kv_blocks,
         )
 
     def _warm_up_atb(self):
@@ -1490,6 +1554,7 @@ class NPUWorker(GPUWorker):
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
+        self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         # EngineCore resolves these after planning the cache groups. Adopt the
         # final values before building worker attention metadata.
         kv_cache_layout = getattr(kv_cache_config, "kv_cache_layout", None)
@@ -1542,6 +1607,8 @@ class NPUWorker(GPUWorker):
         # Plan from this rank's native descriptors before connectors bind to the cache.
         reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, self.vllm_config)
         if reuse_layout is not None:
+            if self.cache_config.enable_extensible_kv_cache:
+                raise NotImplementedError("Layerwise cache reuse is not supported with extensible KV cache on Ascend.")
             kv_cache_config = apply_layerwise_kv_cache_plan(
                 kv_cache_config, self.vllm_config.kv_transfer_config, reuse_layout
             )
@@ -1550,17 +1617,39 @@ class NPUWorker(GPUWorker):
                 reuse_layout.kv_cache_tensors[0].size,
                 reuse_layout.independent_layers,
             )
-        ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
+        extensible = bool(self.cache_config.enable_extensible_kv_cache)
+        if extensible:
+            kv_cache_config = pad_kv_cache_segments(
+                kv_cache_config,
+                self.cache_config.get_resolved_kv_cache_layout(),
+                granule_size(self.device.index),
+                registers_memory=registers_kv_cache_memory(self.vllm_config),
+            )
+            self._kv_cache_config = kv_cache_config
+        else:
+            ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         allocation_context = self._maybe_get_memory_pool_context(tag="kv_cache")
         with self._maybe_get_memory_pool_context(tag="runtime"):
-            self.model_runner.initialize_kv_cache(
-                kv_cache_config,
-                kv_cache_allocation_context=allocation_context,
-            )
+            if extensible:
+                self.model_runner.initialize_kv_cache(
+                    kv_cache_config,
+                    kv_cache_allocation_context=allocation_context,
+                    extensible=True,
+                )
+                kv_cache = self.model_runner.extensible_kv_cache
+                assert kv_cache is not None
+                kv_cache.reserved_headroom_bytes = getattr(self, "peak_activation_memory", 0)
+                kv_cache.warmup_committable_blocks = _min_across_ranks(kv_cache.committable_blocks())
+            else:
+                self.model_runner.initialize_kv_cache(
+                    kv_cache_config,
+                    kv_cache_allocation_context=allocation_context,
+                )
 
-        from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
+        if not extensible:
+            from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
 
-        maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
+            maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
 
         # MRV2's scheduler emits new_block_ids_to_zero whenever this flag is
         # set, so its worker-side consumer must use the same condition.
@@ -1707,8 +1796,24 @@ class NPUWorker(GPUWorker):
         self._refresh_recurrent_gate_biases()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
-    def reload_weights(self, *args, **kwargs) -> None:
-        self.model_runner.reload_weights(*args, **kwargs)
+    def reload_weights(
+        self,
+        weights_iterator: Any = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        kv_cache_loan = (
+            kv_cache_lent_for_weight_update(
+                getattr(self.model_runner, "extensible_kv_cache", None),
+                self.model_runner.get_model(),
+                reclaimable=self._kv_cache_reclaimable,
+                fail_if_short=True,
+            )
+            if is_checkpoint_format
+            else nullcontext()
+        )
+        with kv_cache_loan, set_current_vllm_config(self.vllm_config):
+            self.model_runner.reload_weights(weights_iterator, weights_path, is_checkpoint_format)
         self._refresh_after_weight_update()
 
     def check_health(self) -> None:

@@ -343,6 +343,43 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
+    def supports_extensible_kv_cache(cls) -> bool:
+        return True
+
+    @classmethod
+    def get_vmm_driver(cls):
+        from vllm_ascend.device_allocator.vmm_driver import AscendVmmDriver
+
+        return AscendVmmDriver()
+
+    @classmethod
+    def set_per_process_memory_fraction(
+        cls,
+        fraction: float,
+        device: torch.types.Device = None,
+    ) -> None:
+        torch.npu.set_per_process_memory_fraction(fraction, device)
+
+    @classmethod
+    def extensible_kv_cache_unsupported_reason(cls, vllm_config: VllmConfig, kv_cache_access) -> str | None:
+        from vllm.config.kv_transfer import KVCacheAccess
+
+        if get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY:
+            return "it is not supported on Ascend 310P"
+        if KVPPConfig.from_vllm_config(vllm_config).size > 1:
+            return "KVPP is not supported with extensible KV cache on Ascend"
+        attention_config = getattr(vllm_config, "attention_config", None)
+        if getattr(attention_config, "hisparse_config", None) is not None:
+            return "HiSparse is not supported with extensible KV cache on Ascend"
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
+        sparse_offload = additional_config.get("sparse_kv_offload_config") or {}
+        if isinstance(sparse_offload, dict) and sparse_offload.get("enabled"):
+            return "sparse KV offload is not supported with extensible KV cache on Ascend"
+        if getattr(vllm_config, "kv_transfer_config", None) is not None or kv_cache_access != KVCacheAccess.IN_PROCESS:
+            return "KV transfer connectors are not yet supported with extensible KV cache on Ascend"
+        return None
+
+    @classmethod
     def is_pin_memory_available(cls):
         return True
 
@@ -1207,6 +1244,10 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
             vllm_config.cache_config.calculate_kv_scales = False
 
         _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)
+
+        # Keep extensible KV cache opt-in on Ascend until broadly validated.
+        if vllm_config.cache_config.enable_extensible_kv_cache is None:
+            vllm_config.cache_config.enable_extensible_kv_cache = False
 
     # ==================== 3. MultiModal Config ====================
     multimodal_config = getattr(model_config, "multimodal_config", None) if model_config else None

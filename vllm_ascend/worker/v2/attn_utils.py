@@ -1470,13 +1470,15 @@ def _has_contiguous_cache_in_cross_group_slot(
     )
 
 
-def create_kv_cache_runtime_views(
+def _build_kv_cache_runtime_views(
     kv_cache_config: KVCacheConfig,
-    backing: torch.Tensor,
+    resolve_layer_backing: Callable[[str, int, int], tuple[torch.Tensor, int]],
     attn_groups: Sequence[AttentionGroup],
     kernel_block_sizes: Sequence[int],
     shared_layers: Mapping[str, str],
     layout: KVCacheLayout = KVCacheLayout.LBNHC,
+    *,
+    disallow_contiguous: bool = False,
 ) -> dict[str, Any]:
     """Delegate component views to backends using the descriptor placements."""
     placements = {
@@ -1490,14 +1492,10 @@ def create_kv_cache_runtime_views(
         num_blocks = kv_cache_config.num_blocks_of(descriptor)
         start = descriptor.offset + layer_index * descriptor.layer_stride
         span = (num_blocks - 1) * descriptor.block_stride + layer_spec.page_size_bytes
-        if (
-            num_blocks <= 0
-            or start < 0
-            or descriptor.block_stride < layer_spec.page_size_bytes
-            or start + span > backing.nbytes
-        ):
+        if num_blocks <= 0 or start < 0 or descriptor.block_stride < layer_spec.page_size_bytes:
             raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
-        return descriptor, num_blocks, start, backing[start : start + span]
+        layer_backing, backing_offset = resolve_layer_backing(name, start, span)
+        return descriptor, num_blocks, layer_backing, backing_offset, layer_backing[backing_offset : backing_offset + span]
 
     caches: dict[str, Any] = {}
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
@@ -1506,7 +1504,7 @@ def create_kv_cache_runtime_views(
         get_shapes_and_dtypes = getattr(backend, "get_runtime_shapes_and_dtypes", None)
         for name in group.layer_names:
             layer_spec = _get_layer_kv_cache_spec(spec, name)
-            descriptor, num_blocks, start, raw = _slice_layer(name, layer_spec)
+            descriptor, num_blocks, layer_backing, backing_offset, raw = _slice_layer(name, layer_spec)
             if get_shapes_and_dtypes is not None:
                 cache_shapes, dtypes = get_shapes_and_dtypes(
                     layer_spec,
@@ -1527,10 +1525,10 @@ def create_kv_cache_runtime_views(
                 # upstream's [B, H, N, D] views directly. Narrow descriptor to
                 # this layer and keep layer_stride > 0 for compute_layout_strides.
                 layer_descriptor = replace(
-                    descriptor, layers=[name], offset=start, layer_stride=descriptor.block_stride
+                    descriptor, layers=[name], offset=backing_offset, layer_stride=descriptor.block_stride
                 )
                 (caches[name],) = create_kv_cache_views(
-                    backing,
+                    layer_backing,
                     layer_spec,
                     num_blocks,
                     layout,
@@ -1540,6 +1538,11 @@ def create_kv_cache_runtime_views(
             else:
                 raise NotImplementedError(f"{backend.__name__} does not implement get_runtime_shapes_and_dtypes.")
             if uses_contiguous:
+                if disallow_contiguous:
+                    raise NotImplementedError(
+                        f"Extensible KV cache does not support contiguous cache components "
+                        f"({backend.__name__} for layer {name})."
+                    )
                 if (
                     getattr(layer_spec, "page_size_padded", None) is not None
                     or descriptor.block_stride != layer_spec.page_size_bytes
@@ -1569,6 +1572,81 @@ def create_kv_cache_runtime_views(
     for name, target in shared_layers.items():
         caches[name] = caches[target]
     return caches
+
+
+def create_kv_cache_runtime_views(
+    kv_cache_config: KVCacheConfig,
+    backing: torch.Tensor,
+    attn_groups: Sequence[AttentionGroup],
+    kernel_block_sizes: Sequence[int],
+    shared_layers: Mapping[str, str],
+    layout: KVCacheLayout = KVCacheLayout.LBNHC,
+    *,
+    disallow_contiguous: bool = False,
+) -> dict[str, Any]:
+    """Delegate component views to backends using the descriptor placements."""
+
+    def _resolve_from_backing(name: str, start: int, span: int) -> tuple[torch.Tensor, int]:
+        if start + span > backing.nbytes:
+            raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
+        return backing, start
+
+    return _build_kv_cache_runtime_views(
+        kv_cache_config,
+        _resolve_from_backing,
+        attn_groups,
+        kernel_block_sizes,
+        shared_layers,
+        layout,
+        disallow_contiguous=disallow_contiguous,
+    )
+
+
+def create_committed_kv_cache_runtime_views(
+    kv_cache_config: KVCacheConfig,
+    extensible_kv_cache: Any,
+    attn_groups: Sequence[AttentionGroup],
+    kernel_block_sizes: Sequence[int],
+    shared_layers: Mapping[str, str],
+    layout: KVCacheLayout = KVCacheLayout.LBNHC,
+) -> dict[str, Any]:
+    """Rebuild per-layer Ascend runtime views scoped strictly to committed VMM segments.
+
+    Preserves the exact virtual addresses bound before graph capture while
+    narrowing every view's storage (`untyped_storage().nbytes()`) and leading
+    block dimension to `extensible_kv_cache.num_committed_blocks`.
+    """
+    if not layout.is_block_compact or layout.is_block_outermost:
+        raise NotImplementedError(f"Extensible KV cache on Ascend requires a block-compact layer-outermost layout, got {layout.name}.")
+    if kv_cache_config.num_blocks != extensible_kv_cache.num_committed_blocks:
+        raise ValueError(
+            f"Committed view count mismatch: kv_cache_config has {kv_cache_config.num_blocks} blocks, "
+            f"extensible KV cache committed {extensible_kv_cache.num_committed_blocks}."
+        )
+    segment_views: dict[int, torch.Tensor] = {}
+
+    def _resolve_from_segment(name: str, start: int, span: int) -> tuple[torch.Tensor, int]:
+        segment, seg_offset = extensible_kv_cache._locate(start)
+        seg_buf = segment_views.get(segment)
+        if seg_buf is None:
+            seg_buf = extensible_kv_cache.buffer.segment_view(segment)
+            segment_views[segment] = seg_buf
+        if seg_offset < 0 or seg_offset + span > seg_buf.nbytes:
+            raise ValueError(
+                f"Committed KV cache placement for {name} (offset={seg_offset}, span={span}) "
+                f"exceeds segment {segment} size {seg_buf.nbytes}."
+            )
+        return seg_buf, seg_offset
+
+    return _build_kv_cache_runtime_views(
+        kv_cache_config,
+        _resolve_from_segment,
+        attn_groups,
+        kernel_block_sizes,
+        shared_layers,
+        layout,
+        disallow_contiguous=True,
+    )
 
 
 def _resolve_cache_attention_groups(
@@ -1630,6 +1708,7 @@ def unified_allocate_kv_cache(
     *,
     attn_groups: Sequence[AttentionGroup],
     shared_layers: Mapping[str, str],
+    allocate: Callable[[int], torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     """Materialize the shared pool described by upstream byte placements.
 
@@ -1645,9 +1724,13 @@ def unified_allocate_kv_cache(
     if kv_cache_config.num_blocks <= 0 or backing_size <= 0:
         raise ValueError("Unified KV cache requires positive block count and backing size.")
 
-    # Preserve the existing 2 MiB base-address alignment for KV transfer.
-    logger.info("Allocating unified KV cache: %d bytes", backing_size)
-    buf = _allocate_int8_cache_tensor(backing_size, KV_CACHE_BUFFER_ALIGNMENT, device)
+    if allocate is not None:
+        logger.info("Allocating extensible unified KV cache virtual reservation: %d bytes", backing_size)
+        buf = allocate(backing_size)
+    else:
+        # Preserve the existing 2 MiB base-address alignment for KV transfer.
+        logger.info("Allocating unified KV cache: %d bytes", backing_size)
+        buf = _allocate_int8_cache_tensor(backing_size, KV_CACHE_BUFFER_ALIGNMENT, device)
     return create_kv_cache_runtime_views(
         kv_cache_config,
         buf,
@@ -1655,6 +1738,7 @@ def unified_allocate_kv_cache(
         kernel_block_sizes,
         shared_layers,
         layout,
+        disallow_contiguous=allocate is not None,
     )
 
 
@@ -1697,6 +1781,59 @@ def _can_use_unified_kv_cache(
     return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
 
 
+def extensible_kv_cache_unsupported_reason_for_layers(
+    vllm_config: VllmConfig,
+    layer_configs: Mapping[str, KVCacheLayerConfig],
+) -> str | None:
+    """Return why a worker's KV cache layers cannot use Ascend's extensible allocator."""
+    if not layer_configs:
+        return "the model has no KV cache"
+    if KVPPConfig.from_vllm_config(vllm_config).size > 1:
+        return "KVPP is not supported with extensible KV cache on Ascend"
+    attention_config = getattr(vllm_config, "attention_config", None)
+    if getattr(attention_config, "hisparse_config", None) is not None:
+        return "HiSparse is not supported with extensible KV cache on Ascend"
+    if get_ascend_config().sparse_kv_offload_config.enabled:
+        return "sparse KV offload is not supported with extensible KV cache on Ascend"
+    if vllm_config.kv_transfer_config is not None:
+        return "KV transfer connectors are not yet supported with extensible KV cache on Ascend"
+
+    import vllm.envs as envs_vllm
+
+    layout_name = vllm_config.cache_config.kv_cache_layout or envs_vllm.VLLM_KV_CACHE_LAYOUT
+    if layout_name is not None:
+        from vllm.v1.attention.backends.utils import _layout_from_name
+
+        layout = _layout_from_name(layout_name)
+        if not layout.is_block_compact or layout.is_block_outermost:
+            return f"KV cache layout {layout.name} is not a block-compact layer-outermost layout"
+
+    attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+    model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
+    in_unified_allowlist = model_type in _UNIFIED_KV_CACHE_MODEL_TYPES
+
+    for layer_name, layer_config in layer_configs.items():
+        spec = layer_config.spec
+        if isinstance(spec, EncoderOnlyAttentionSpec):
+            continue
+        if getattr(spec, "store_on_host", False):
+            return f"layer {layer_name} stores its KV cache on host"
+        layer = attn_layers.get(layer_name)
+        if layer is None:
+            return f"layer {layer_name} is not registered in static_forward_context"
+        backend = layer.get_attn_backend()
+        if not in_unified_allowlist and getattr(backend, "supports_unified_kv_cache", False) is not True:
+            return (
+                f"model_type={model_type!r} ({backend.__name__}) does not use "
+                "Ascend's unified KV cache allocator"
+            )
+        if not _supports_kv_cache_runtime_views(backend, spec):
+            return f"backend {backend.__name__} does not support unified KV cache runtime views"
+        if _uses_contiguous_cache_components(backend, spec):
+            return f"backend {backend.__name__} uses contiguous cache components"
+    return None
+
+
 def allocate_kv_cache_main(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -1712,8 +1849,6 @@ def allocate_kv_cache_main(
     still consumes separate K/V (and backend-specific state) tensors, so keep
     the Ascend allocation/reshape contract behind the new entry point.
     """
-    if allocate is not None:
-        raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     _, shared_layers, attn_groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
     if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups):
@@ -1724,6 +1859,11 @@ def allocate_kv_cache_main(
             kernel_block_sizes,
             attn_groups=attn_groups,
             shared_layers=shared_layers,
+            allocate=allocate,
+        )
+    if allocate is not None:
+        raise NotImplementedError(
+            "Extensible KV cache allocation on Ascend requires the unified non-contiguous KV cache path."
         )
 
     raw_tensors = _allocate_kv_cache(
